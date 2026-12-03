@@ -297,6 +297,14 @@ int64_t g_ring_small_max = 0;
 // 1,512 / 1,605, 32K 2,485 / 2,660 (both chunk 8192), 128K with KV streaming 2,346 / 2,392 (the chunk falls from
 // 8192 to 6144, but more experts stay resident).  A native pack likewise when the native kernels (moe_fused_iq.hpp)
 // take any of its layers: IQ2_XS, 4K / 32K, their first version at 384 slots -3% / -6% against MMQ, at 512 +8% / 0%.
+// local (2026-12-03, RTX 3060 Ti on a PCIe Gen4 x1 slot): STRATA_LOCAL_PF_CPU_ALL=1 lets the CPU share take every
+// non-resident expert of a chunk the share applies to - a mixed (per-expert K) layer's too, its jobs carrying their own
+// format as decode's do, and an expert routed more than MAXT tokens as several jobs of at most MAXT tokens - instead of
+// streaming them over a link that moves 1.5 GB/s.  Off (unset): the upstream rules, unchanged.
+inline bool pf_cpu_all() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_LOCAL_PF_CPU_ALL"); return e && std::atoi(e) != 0; }();
+    return v;
+}
 inline bool fused_ring() {
     if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
@@ -4494,7 +4502,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         // (QuantLab v6: not for a per-expert K layer - the CPU thread computes with the layer's one format)
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && !m.pp && !lay.fmt.empty() && !lay.layer_mixed(l);
+                                         lay.native && !m.pp && !lay.fmt.empty() && (!lay.layer_mixed(l) || pf_cpu_all());
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -4623,7 +4631,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ++nstream;
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
-                                if (c <= strata::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+                                if ((c <= strata::kernels::cpu::MAXT || pf_cpu_all()) && (m.src->pinned(l, e) || !m.src->transient(l, e)))
                                     cand.emplace_back(c, e);
                             }
                             std::sort(cand.begin(), cand.end());
@@ -4713,12 +4721,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (mixed_mmq) {   // QuantLab: the rows in class order and the class groups (order stays in id order)
                             const bool cpu_any = std::any_of(on_cpu.begin(), on_cpu.end(), [](auto v) { return v != 0; });
                             const bool peer_any = std::any_of(on_peer.begin(), on_peer.end(), [](auto v) { return v != 0; });
-                            if (cpu_any || peer_any || !order_peer.empty()) {
+                            if ((cpu_any && !pf_cpu_all()) || peer_any || !order_peer.empty()) {
                                 err = "prefill: STRATA_QL_MMQ_MIXED takes no CPU or peer share of a mixed layer";
                                 return false;
                             }
+                            // local: with STRATA_LOCAL_PF_CPU_ALL the CPU's experts follow the class groups (their rows
+                            // are the last rows_cpu, where the CPU thread's rows are uploaded)
                             detail::mmq_class_rows(ids_h, T * K, (int32_t) K, m.cnt, m.off, order,
-                                                   lay.ecls.data() + lay.eidx(l, 0), slot_h, src_h, MMQ_GROUP, mx);
+                                                   lay.ecls.data() + lay.eidx(l, 0), slot_h, src_h, MMQ_GROUP, mx,
+                                                   cpu_any ? &on_cpu : nullptr);
                         } else if (detail::mmq_resident_sort_eligible((sort_all || sort_full) && on_peer.empty(), use_mmq, lay.native,
                                 m.cache != nullptr, m.host_res ? m.host_res + (size_t) l * m.g->n_expert : nullptr,
                                 m.g->n_expert, stream_all, !stream_all || seq_start[(size_t) l] == seq_start[(size_t) l + 1]))
@@ -4828,7 +4839,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
                                 cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, this]() -> bool {
+                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, &lay, src_h, l, T, r0c, this]() -> bool {
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
@@ -4847,18 +4858,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         strata::kernels::cpu::native_quant_act(cf, m.cpu_x + (size_t) t * N,
                                                                                m.cpu_nact.data() + (size_t) t * AB);
                                 m.cpu_jobs.clear();
+                                // local (STRATA_LOCAL_PF_CPU_ALL): a mixed layer's expert carries its own format, as
+                                // decode's jobs do (the activations stay the layer's), and an expert routed more than
+                                // MAXT tokens is cut into jobs of at most MAXT
+                                const bool mixed_l = lay.layer_mixed(l);
+                                constexpr int MT = strata::kernels::cpu::MAXT;
                                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                     if (!on_cpu[(size_t) e]) continue;
-                                    strata::kernels::cpu::ExpertJobMulti j;
-                                    j.blob = cpu_blob[(size_t) e];
-                                    j.nt = m.cnt[(size_t) e];
-                                    for (int r = 0; r < j.nt; ++r) {
-                                        const int64_t p = (int64_t) m.off[(size_t) e] + r;
-                                        if (q2) j.act[r] = &m.cpu_actq[(size_t) src_h[(size_t) p]];
-                                        else j.nact[r] = m.cpu_nact.data() + (size_t) src_h[(size_t) p] * AB;
-                                        j.out[r] = m.cpu_rows + (size_t) (p - r0c) * N;
+                                    const int cnt_e = m.cnt[(size_t) e];
+                                    for (int r0 = 0; r0 < cnt_e; r0 += MT) {
+                                        strata::kernels::cpu::ExpertJobMulti j;
+                                        j.blob = cpu_blob[(size_t) e];
+                                        j.fmt = mixed_l ? &lay.fmt_of(l, e) : nullptr;
+                                        j.nt = std::min(MT, cnt_e - r0);
+                                        for (int r = 0; r < j.nt; ++r) {
+                                            const int64_t p = (int64_t) m.off[(size_t) e] + r0 + r;
+                                            if (q2) j.act[r] = &m.cpu_actq[(size_t) src_h[(size_t) p]];
+                                            else j.nact[r] = m.cpu_nact.data() + (size_t) src_h[(size_t) p] * AB;
+                                            j.out[r] = m.cpu_rows + (size_t) (p - r0c) * N;
+                                        }
+                                        m.cpu_jobs.push_back(j);
                                     }
-                                    m.cpu_jobs.push_back(j);
                                 }
                                 cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
                                 cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

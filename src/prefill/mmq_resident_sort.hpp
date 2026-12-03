@@ -94,7 +94,7 @@ struct MixedGroups {
 // or peer share), off has count.size() + 1 entries, slot / src hold `routes` entries.  cls[e] is expert e's class.
 inline void mmq_class_rows(const int32_t* ids, int64_t routes, int32_t k, const std::vector<int32_t>& count,
                            std::vector<int32_t>& off, const std::vector<int32_t>& order, const uint8_t* cls, int32_t* slot,
-                           int32_t* src, int group, MixedGroups& mg) {
+                           int32_t* src, int group, MixedGroups& mg, const std::vector<char>* tail = nullptr) {
     mg.corder = order;
     std::stable_sort(mg.corder.begin(), mg.corder.end(), [&](int32_t a, int32_t b) {
         return cls[a] != cls[b] ? cls[a] < cls[b] : a < b;
@@ -105,6 +105,14 @@ inline void mmq_class_rows(const int32_t* ids, int64_t routes, int32_t k, const 
         off[(size_t) e] = cursor;
         cursor += count[(size_t) e];
     }
+    // local (STRATA_LOCAL_PF_CPU_ALL): the CPU share's experts after the class groups, in id order - the block the
+    // prompt path's CPU rows land in (the last rows_cpu rows), as the non-mixed layout puts them
+    if (tail != nullptr)
+        for (size_t e = 0; e < tail->size(); ++e)
+            if ((*tail)[e]) {
+                off[e] = cursor;
+                cursor += count[e];
+            }
     off.back() = cursor;
     std::vector<int32_t> fill(off.begin(), off.end() - 1);
     for (int64_t i = 0; i < routes; ++i) {   // token-major, rank-major: the within-expert row order is unchanged
