@@ -17,7 +17,13 @@ What was checked, off the Orin:
 - The Arm quant tier, built without i8mm and with it (Apple clang 21, M3 Pro): `quant_selftest` passes both ways
   (44 dot kernels, 6 activation kernels, 0 failures). Neither build has an SMMLA instruction in `dot_neon.o` or
   `act_neon.o`.
-- Not checked: a CUDA build for sm_87, ggml-cpu without i8mm, a run of anything on an Orin.
+- A CUDA build with sm_87 (x86 host, CUDA 12.9, `-DCMAKE_CUDA_ARCHITECTURES="86;87" -DSTRATA_GEOMETRY=q4_lite`): it
+  builds, and the binary holds sm_87 code beside the sm_86 code (57 and 58 named images).
+- A cross build for aarch64 (x86 host, `aarch64-linux-gnu-g++` 13.3, nvcc 12.9 with the linux-sbsa cudart and cuBLAS
+  12.9 from NVIDIA's redist, OpenSSL 3.0.13 arm64 from Ubuntu's ports, `STRATA_PORTABLE=ON`, sm_87, q4_lite): `strata`
+  compiles and links (TLS on). Its disassembly has no SMMLA / UMMLA / USMMLA / BFMMLA / BFDOT / USDOT / SUDOT, and
+  258 SDOT. It is a check only: JetPack 7.2.2 ships CUDA 13.2, so build on the board (or cross-build with 13.2's libraries).
+- Not checked: a run of anything on an Orin.
 
 The CUDA code has no test that picks out sm_86 alone except the RTX 30 speed defaults (`engine/src/core/nv_defaults.cpp`:
 the `STRATA_*` list for compute capability 8.6). An Orin is 8.7, so it gets none of them. They were measured on RTX 30
@@ -110,6 +116,37 @@ fp32, 16 KiB with `STRATA_REMOTE_ROWS=bf16` (opt-in on the main board: it change
 
 In Strata Link's own three-PC test on 1 GbE, the relay's link ran at line rate on prompts (REMOTE_STAGE.md).
 On three Orins the GPU's time per layer is likely to be longer than the link's, but that is not measured.
+
+## Three stages on one PC, with a 1 GbE-like link (measured)
+
+The three-board layout was run on one Linux PC before any Orin: three processes on one RTX 3090 (layers 0-13 with
+the head and the draft layer, 14-26 as a relay, 27-39), the two workers in their own network namespaces, every link
+a veth pair. With `tc netem rate 1gbit delay 100us` on each end, a socket test moved 119 MB/s and ping said
+0.33 ms round trip (a real 1 GbE switch: about 117 MB/s).
+
+Qwen4-35B-A3B Q8_0 (unsloth, PLE IQ4_NL), `--expert-cache 1600` in each process (4,800 in one process), int8 KV,
+`--spec 2` with the MTP head, temperature 0, three short prompts of 400 tokens each and one 4,029-token prompt.
+Engine 0.1.74-link (this branch), driver 580, CUDA 12.9, 2026-12-18.
+
+| | decode, short (mean of 3) | prompt, 4,029 tokens |
+|---|---|---|
+| one process, no split | 136.1 tok/s | 3,630 tok/s (1.11 s) |
+| three stages, link not limited | 70.2 tok/s | 2,327 tok/s (1.73 s) |
+| three stages, 1 GbE, fp32 rows | 66.3 tok/s | 699 tok/s (5.77 s) |
+| three stages, 1 GbE, `STRATA_REMOTE_ROWS=bf16` | 68.1 tok/s | 1,134 tok/s (3.55 s) |
+
+- The link: 1 GbE against no limit cost 6% of the decode (about 0.8 ms a token) and made a 4K prompt 4.0 s
+  slower in fp32 rows, 1.8 s with bf16 rows. On an Orin each token takes longer to compute, so the decode's share
+  would be smaller; the prompt's added seconds would be the same.
+- One process against three stages without a limit (136 against 70) is not the link: three processes shared one
+  GPU and one CPU here, which boards do not. That number says nothing about three Orins.
+- Answers: with temperature 0 the short answers differed from run to run in one process as well as in three, so
+  the split is not what changes them (the engine's CPU expert path depends on timing: `STRATA_VERIFY_DEFER_CPU`, the
+  Strata Link default, says it changes the output). The 4K prompt's answer was the same in every fp32 run.
+- Memory, as the logs say it: each worker pinned only its layers' experts (`expert arena: layers 27-39 only
+  (10.36 of 31.88 GiB)`) and kept its own GPU cache of them on top. On an Orin both come out of the same 16 GB.
+
+The scripts (namespaces, keys, workers, the bench) are in [engine/jetson/sim](../engine/jetson/sim/README.md).
 
 ## Order of the first tests
 
