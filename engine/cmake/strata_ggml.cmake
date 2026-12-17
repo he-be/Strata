@@ -21,6 +21,7 @@ endif()
 endmacro()
 
 # the root project's ggml-base / ggml-cpu: the forced GGML_* options per build kind (portable, ISA floor, native) and the subproject
+set(_STRATA_GGML_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")   # this folder (a macro body sees its caller's CMAKE_CURRENT_LIST_DIR)
 macro(strata_ggml_configure_root)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   set(GGML_STATIC ON CACHE BOOL "" FORCE)
@@ -34,7 +35,7 @@ macro(strata_ggml_configure_root)
     # host's, so the engine built here does not depend on which core the compiler ran on.  Without it GGML_NATIVE OFF would leave
     # ggml-cpu at plain armv8-a, and a native pack's CPU experts would lose the NEON dot products.
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-    set(STRATA_ARM64_ARCH "armv8.2-a+dotprod+fp16+i8mm" CACHE STRING "arm64: ggml-cpu's -march for a STRATA_PORTABLE build")
+    include(${_STRATA_GGML_CMAKE_DIR}/strata_arm64_arch.cmake)   # STRATA_ARM64_ARCH: i8mm unless the build CPU has none (a Jetson Orin)
     set(GGML_CPU_ARM_ARCH "${STRATA_ARM64_ARCH}" CACHE STRING "" FORCE)
   elseif(STRATA_PORTABLE)
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)

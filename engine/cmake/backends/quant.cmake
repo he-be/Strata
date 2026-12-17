@@ -95,12 +95,17 @@ macro(strata_quant_layer)
     target_sources(strata_quant PRIVATE ${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp)
     target_compile_definitions(strata_quant PRIVATE STRATA_QUANT_ARM_TIERS=1)
     set(STRATA_QUANT_NEON_EXTRA "" CACHE STRING "extra compile options for the Arm tier files (experiments), semicolon separated")
+    # The -march of the Arm tier files is STRATA_ARM64_ARCH, the same cache value ggml-cpu's portable build takes (cmake/strata_ggml.cmake).
+    # The default is the Spark's and the Mac's (with i8mm), so their builds do not change; built on a CPU without i8mm (a Jetson Orin's
+    # Cortex-A78AE) it is armv8.2-a+dotprod+fp16 (cmake/strata_arm64_arch.cmake).  ggml's i8mm branches are behind __ARM_FEATURE_MATMUL_INT8,
+    # so without the feature they are not compiled and no SMMLA can reach a CPU that does not have it.
+    include(${_sq}/cmake/strata_arm64_arch.cmake)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;-ffp-contract=fast;${STRATA_QUANT_NEON_EXTRA}")
+                                  "-march=${STRATA_ARM64_ARCH};-ffp-contract=fast;${STRATA_QUANT_NEON_EXTRA}")
     else()
       set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;${STRATA_QUANT_NEON_EXTRA}")
+                                  "-march=${STRATA_ARM64_ARCH};${STRATA_QUANT_NEON_EXTRA}")
     endif()
   endif()
   add_executable(quant_bench ${_sq}/tests/quant/quant_bench.cpp)   # one-thread GB/s of every kernel (no ggml); not a test
